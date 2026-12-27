@@ -112,6 +112,10 @@ set -eu
 printf '%s\n' "$*" >>"$TEST_LOG_DIR/systemctl.log"
 
 case " $* " in
+  *" show "*)
+    [ -n "${TEST_SYSTEMCTL_SHOW-}" ] || exit 1
+    printf '%s\n' "$TEST_SYSTEMCTL_SHOW"
+    ;;
   *" status "*)
     printf 'status for %s\n' "$*"
     ;;
@@ -201,6 +205,7 @@ reset_state() {
   unset TEST_BUSCTL_USER_UNITS_JSON TEST_BUSCTL_SYSTEM_UNITS_JSON
   unset TEST_BUSCTL_BLOCK_SCOPE TEST_BUSCTL_BLOCK_STARTED_FILE TEST_BUSCTL_RELEASE_FILE
   unset TEST_JOURNALCTL_BLOCK_ON_FOLLOW TEST_JOURNALCTL_PID_FILE TEST_VIEWER_EXIT_AFTER_FIRST_LINE
+  unset TEST_SYSTEMCTL_SHOW
   unset ROFI_SYSTEMD_DEFAULT_ACTION ROFI_SYSTEMD_FORCE_INLINE ROFI_SYSTEMD_GET_UNITS_STRATEGY
   unset TEST_JOURNAL_READABLE
   unset ROFI_SYSTEMD_LOG_VIEWER ROFI_SYSTEMD_SUDO
@@ -402,6 +407,73 @@ test_unit_list_shows_bindings() {
   assert_contains "$LOG_DIR/rofi.log" $'Alt+e\302\240enable   Alt+d\302\240disable   Alt+k\302\240stop   Alt+r\302\240restart   Alt+t\302\240tail   Alt+l\302\240boot_logs'
 }
 
+# Select demo.service, pick "status", and check which actions were offered.
+assert_actions_offered() {
+  export TEST_BUSCTL_SYSTEM_UNIT_FILES_JSON='{"type":"a(ss)","data":[[["demo.service","enabled"]]]}'
+  export TEST_ROFI_RESPONSE_1=0
+  export TEST_ROFI_RESPONSE_2=status
+
+  run_inline
+
+  local offered
+  offered=$(sed '1,/^=== invocation 2 ===$/d' "$LOG_DIR/rofi-stdin.log" | xargs)
+  if [ "$offered" != "$1" ]; then
+    echo "expected actions: $1" >&2
+    echo "offered actions:  $offered" >&2
+    exit 1
+  fi
+}
+
+test_running_unit_menu() {
+  reset_state
+  export TEST_SYSTEMCTL_SHOW='LoadState=loaded
+ActiveState=active
+SubState=running
+UnitFileState=enabled
+Description=Demo <a=b> & co
+CanStart=yes
+CanStop=yes
+Result=success
+ActiveEnterTimestamp=Tue 2026-12-22 12:07:02 GMT'
+  assert_actions_offered "status disable stop restart tail boot_logs"
+
+  assert_contains "$LOG_DIR/rofi.log" "[system] demo.service: Demo &lt;a=b&gt; &amp; co"
+  assert_contains "$LOG_DIR/rofi.log" "active (running) since Tue 2026-12-22 12:07:02 GMT"
+  assert_empty "$LOG_DIR/sudo.log"
+}
+
+test_failed_unit_menu() {
+  reset_state
+  export TEST_SYSTEMCTL_SHOW='LoadState=loaded
+ActiveState=failed
+SubState=failed
+UnitFileState=disabled
+CanStart=yes
+CanStop=yes
+Result=exit-code'
+  assert_actions_offered "status enable start tail boot_logs"
+
+  assert_contains "$LOG_DIR/rofi.log" "failed (failed, exit-code)"
+}
+
+test_masked_unit_menu() {
+  reset_state
+  export TEST_SYSTEMCTL_SHOW='LoadState=masked
+ActiveState=inactive
+SubState=dead
+UnitFileState=masked
+CanStart=no
+CanStop=no'
+  assert_actions_offered "status tail boot_logs"
+}
+
+test_unknown_state_offers_everything() {
+  reset_state
+  assert_actions_offered "status enable disable start stop restart tail boot_logs"
+
+  assert_contains "$LOG_DIR/rofi.log" "state unavailable"
+}
+
 test_user_tail_uses_user_unit_flag() {
   reset_state
   run_inline --run-action tail demo.service user
@@ -592,6 +664,10 @@ test_system_status_avoids_sudo
 test_restart_uses_sudo_then_status
 test_start_uses_sudo_then_status
 test_unit_list_shows_bindings
+test_running_unit_menu
+test_failed_unit_menu
+test_masked_unit_menu
+test_unknown_state_offers_everything
 test_user_tail_uses_user_unit_flag
 test_log_viewer_gets_logs_only
 test_log_viewer_supports_shell_quoting_and_pipelines
