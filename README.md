@@ -33,6 +33,7 @@ has been selected. This can be changed by setting `ROFI_SYSTEMD_DEFAULT_ACTION`
 to a different action, i.e. one of:
  - enable
  - disable
+ - start
  - stop
  - status
  - restart
