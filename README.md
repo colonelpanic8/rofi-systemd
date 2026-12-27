@@ -26,6 +26,10 @@ you will also need some type of terminal application. RXVT unicode is used as
 the default terminal for this purpose, but you can change this default by
 setting the `ROFI_SYSTEMD_TERM` environment variable.
 
+Set `ROFI_SYSTEMD_LOG_VIEWER` to pipe the `tail` and `boot_logs` output into a
+command of your choice, such as `lnav`. By default `tail` is printed directly
+and `boot_logs` is shown in `less`.
+
 ## Default action
 
 The default behavior of rofi-systemd is to pop up a menu of actions once a unit

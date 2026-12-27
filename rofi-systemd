@@ -1,6 +1,7 @@
 #!/usr/bin/env sh
 
 term=${ROFI_SYSTEMD_TERM-urxvt -e}
+log_viewer=${ROFI_SYSTEMD_LOG_VIEWER-}
 default_action=${ROFI_SYSTEMD_DEFAULT_ACTION-list_actions}
 rofi_command=${ROFI_SYSTEMD_ROFI_COMMAND-"rofi $@ -dmenu -i -p"}
 truncate_length=${ROFI_SYSTEMD_TRUNCATE_LENGTH-60}
@@ -214,6 +215,16 @@ run_action_with_output() {
 	if [ -z "${ROFI_SYSTEMD_FORCE_INLINE-}" ] && [ ! -t 1 ]; then
 		launch_in_terminal
 	fi
+
+	case "$action" in
+		tail|boot_logs)
+			if [ -n "$log_viewer" ]; then
+				# shellcheck disable=SC2086
+				execute_action | $log_viewer
+				return
+			fi
+			;;
+	esac
 
 	case "$action" in
 		tail)

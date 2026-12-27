@@ -140,6 +140,11 @@ cat >"$BIN_DIR/less" <<'EOF'
 cat >/dev/null
 EOF
 
+cat >"$BIN_DIR/fake-viewer" <<'EOF'
+#!/bin/sh
+{ printf 'args: %s\n' "$*"; cat; } >"$TEST_LOG_DIR/viewer.log"
+EOF
+
 cat >"$BIN_DIR/fake-term" <<'EOF'
 #!/bin/sh
 set -eu
@@ -168,6 +173,8 @@ reset_state() {
   unset TEST_BUSCTL_USER_UNITS_JSON TEST_BUSCTL_SYSTEM_UNITS_JSON
   unset TEST_BUSCTL_BLOCK_SCOPE TEST_BUSCTL_BLOCK_STARTED_FILE TEST_BUSCTL_RELEASE_FILE
   unset ROFI_SYSTEMD_DEFAULT_ACTION ROFI_SYSTEMD_FORCE_INLINE ROFI_SYSTEMD_GET_UNITS_STRATEGY
+  unset ROFI_SYSTEMD_LOG_VIEWER
+  : >"$LOG_DIR/viewer.log"
   unset ROFI_SYSTEMD_MANAGER_COLUMN_WIDTH ROFI_SYSTEMD_STATUS_COLUMN_WIDTH ROFI_SYSTEMD_TERM
   unset ROFI_SYSTEMD_TRUNCATE_LENGTH ROFI_SYSTEMD_UNIT_COLUMN_WIDTH
 }
@@ -322,6 +329,22 @@ test_user_tail_uses_user_unit_flag() {
   assert_contains "$LOG_DIR/journalctl.log" "--user-unit=demo.service -f"
 }
 
+test_log_viewer_gets_logs_only() {
+  local action
+  for action in tail boot_logs; do
+    reset_state
+    export ROFI_SYSTEMD_LOG_VIEWER="fake-viewer -q"
+    run_inline --run-action "$action" demo.service user
+    assert_contains "$LOG_DIR/viewer.log" "args: -q"
+    assert_contains "$LOG_DIR/viewer.log" "journal for --user-unit=demo.service"
+  done
+
+  reset_state
+  export ROFI_SYSTEMD_LOG_VIEWER=fake-viewer
+  run_inline --run-action status demo.service user
+  assert_empty "$LOG_DIR/viewer.log"
+}
+
 test_non_tty_relaunches_through_terminal_command() {
   reset_state
   export ROFI_SYSTEMD_TERM=fake-term
@@ -364,6 +387,7 @@ test_default_status_column_does_not_truncate_known_statuses
 test_system_status_avoids_sudo
 test_restart_uses_sudo_then_status
 test_user_tail_uses_user_unit_flag
+test_log_viewer_gets_logs_only
 test_non_tty_relaunches_through_terminal_command
 test_rofi_starts_before_unit_enumeration_finishes
 
