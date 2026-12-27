@@ -315,6 +315,17 @@ test_restart_uses_sudo_then_status() {
   assert_contains "$LOG_DIR/systemctl.log" "--system status --no-pager -- demo.service"
 }
 
+test_unit_list_shows_bindings() {
+  reset_state
+  export TEST_BUSCTL_SYSTEM_UNIT_FILES_JSON='{"type":"a(ss)","data":[[["demo.service","enabled"]]]}'
+  export TEST_ROFI_RESPONSE_1=0
+  export TEST_ROFI_RESPONSE_2=status
+
+  run_inline
+
+  assert_contains "$LOG_DIR/rofi.log" "Alt+e&#160;enable   Alt+d&#160;disable   Alt+k&#160;stop   Alt+r&#160;restart   Alt+t&#160;tail   Alt+l&#160;boot_logs"
+}
+
 test_user_tail_uses_user_unit_flag() {
   reset_state
   run_inline --run-action tail demo.service user
@@ -363,6 +374,7 @@ test_menu_uses_fixed_width_columns
 test_default_status_column_does_not_truncate_known_statuses
 test_system_status_avoids_sudo
 test_restart_uses_sudo_then_status
+test_unit_list_shows_bindings
 test_user_tail_uses_user_unit_flag
 test_non_tty_relaunches_through_terminal_command
 test_rofi_starts_before_unit_enumeration_finishes

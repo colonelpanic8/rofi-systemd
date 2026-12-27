@@ -42,7 +42,8 @@ to a different action, i.e. one of:
 
 ## Keybindings
 
-You can trigger an action other than the default action by using the following keybindings:
+You can trigger an action other than the default action by using the following keybindings,
+which are also shown below the list of units:
  - enable="Alt+e"
  - disable="Alt+d"
  - stop="Alt+k"
