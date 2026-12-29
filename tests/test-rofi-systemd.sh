@@ -383,6 +383,14 @@ test_restart_uses_sudo_then_status() {
   assert_contains "$LOG_DIR/systemctl.log" "--system status --no-pager -- demo.service"
 }
 
+test_start_uses_sudo_then_status() {
+  reset_state
+  run_inline --run-action start demo.service system
+
+  assert_contains "$LOG_DIR/sudo.log" "systemctl --system start -- demo.service"
+  assert_contains "$LOG_DIR/systemctl.log" "--system status --no-pager -- demo.service"
+}
+
 test_user_tail_uses_user_unit_flag() {
   reset_state
   run_inline --run-action tail demo.service user
@@ -571,6 +579,7 @@ test_default_status_column_does_not_truncate_known_statuses
 test_all_strategy_joins_units_with_unit_files
 test_system_status_avoids_sudo
 test_restart_uses_sudo_then_status
+test_start_uses_sudo_then_status
 test_user_tail_uses_user_unit_flag
 test_log_viewer_gets_logs_only
 test_log_viewer_supports_shell_quoting_and_pipelines

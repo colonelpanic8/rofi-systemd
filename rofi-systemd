@@ -142,6 +142,7 @@ boot_logs_key="Alt+l"
 
 all_actions="enable
 disable
+start
 stop
 status
 restart
@@ -221,7 +222,7 @@ run_journalctl() {
 
 execute_action() {
 	case "$action" in
-		enable|disable|stop|restart)
+		enable|disable|start|stop|restart)
 			command_status=0
 			run_systemctl "$manager" "$action" -- "$service_name" || command_status=$?
 			printf '\n'
