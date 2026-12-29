@@ -140,6 +140,12 @@ restart_key="Alt+r"
 tail_key="Alt+t"
 boot_logs_key="Alt+l"
 
+# Non-breaking spaces keep each key beside its action when rofi wraps the line.
+nbsp=$(printf '\302\240')
+bindings_help="Act immediately:  $enable_key${nbsp}enable   $disable_key${nbsp}disable   \
+$stop_key${nbsp}stop   $restart_key${nbsp}restart   $tail_key${nbsp}tail   \
+$boot_logs_key${nbsp}boot_logs"
+
 all_actions="enable
 disable
 start
@@ -357,6 +363,8 @@ select_service_and_act() {
 		cut -f1 |
 		$rofi_command "systemd unit: " \
 			-format i -no-custom \
+			-mesg "$bindings_help" \
+			-theme-str 'mainbox { children: [ inputbar, listview, message ]; }' \
 			-kb-custom-1 "${enable_key}" \
 			-kb-custom-2 "${disable_key}" \
 			-kb-custom-3 "${stop_key}" \
