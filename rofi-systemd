@@ -5,10 +5,11 @@ log_viewer=${ROFI_SYSTEMD_LOG_VIEWER-}
 default_action=${ROFI_SYSTEMD_DEFAULT_ACTION-list_actions}
 rofi_command=${ROFI_SYSTEMD_ROFI_COMMAND-"rofi $@ -dmenu -i -p"}
 truncate_length=${ROFI_SYSTEMD_TRUNCATE_LENGTH-60}
-get_units_strategy=${ROFI_SYSTEMD_GET_UNITS_STRATEGY-files}
+get_units_strategy=${ROFI_SYSTEMD_GET_UNITS_STRATEGY-all}
 manager_column_width=${ROFI_SYSTEMD_MANAGER_COLUMN_WIDTH-8}
 unit_column_width=${ROFI_SYSTEMD_UNIT_COLUMN_WIDTH-$truncate_length}
-status_column_width=${ROFI_SYSTEMD_STATUS_COLUMN_WIDTH-18}
+status_column_width=${ROFI_SYSTEMD_STATUS_COLUMN_WIDTH-30}
+sudo_command=${ROFI_SYSTEMD_SUDO-sudo}
 
 tab=$(printf '\t')
 script_dir=$(CDPATH=; cd -- "$(dirname -- "$0")" && pwd)
@@ -22,11 +23,38 @@ call_systemd_dbus() {
 }
 
 unit_files() {
-	call_systemd_dbus "--$1" ListUnitFiles | jq -r '.data[][] | [.[0], .[1]] | @tsv'
+	call_systemd_dbus "--$1" ListUnitFiles | jq -r '.data[][] | [(.[0] | sub(".*/"; "")), .[1]] | join("\t")'
 }
 
 running_units() {
-	call_systemd_dbus "--$1" ListUnits | jq -r '.data[][] | [.[0], .[3]] | @tsv'
+	call_systemd_dbus "--$1" ListUnits | jq -r '.data[][] | [.[0], .[3]] | join("\t")'
+}
+
+# Like running_units, without entries that no action applies to: devices, and
+# units that are only referenced by others.
+actionable_running_units() {
+	call_systemd_dbus "--$1" ListUnits |
+		jq -r '.data[][] | select(.[2] != "not-found" and (.[0] | endswith(".device") | not)) | [.[0], .[3]] | join("\t")'
+}
+
+# ListUnits lacks units that aren't loaded, and ListUnitFiles lacks template
+# instances and runtime state, so join the two.
+merged_units() {
+	{
+		actionable_running_units "$1" | sed 's/^/active	/'
+		unit_files "$1" | sed 's/^/file	/'
+	} | awk -F "$tab" -v OFS="$tab" '
+		$2 ~ /@\.[^.]+$/ { next }
+		{ seen[$2] = 1 }
+		$1 == "active" { active[$2] = $3 }
+		$1 == "file" { file[$2] = $3 }
+		END {
+			for (unit in seen) {
+				separator = (unit in active) && (unit in file) ? "/" : ""
+				print unit, active[unit] separator file[unit]
+			}
+		}
+	'
 }
 
 format_units() {
@@ -40,11 +68,6 @@ format_units() {
 		-v status_column_width="$status_column_width" \
 		-v tab="$tab" \
 		-v truncate_length="$truncate_length" '
-		function normalize_unit_name(unit_name) {
-			sub(/^.*\//, "", unit_name)
-			return unit_name
-		}
-
 		function truncate_display(text, limit, visible_length) {
 			if (limit !~ /^[0-9]+$/ || limit <= 0) {
 				return text
@@ -74,13 +97,12 @@ format_units() {
 		{
 			unit_name = $1
 			unit_status = $2
-			normalized_unit_name = normalize_unit_name(unit_name)
 			display_manager = fit_column("[" manager "]", manager_column_width)
-			display_unit = fit_column(normalized_unit_name, unit_column_width)
+			display_unit = fit_column(unit_name, unit_column_width)
 			display_status = fit_column("(" unit_status ")", status_column_width)
 
 			printf "%s %s %s%s%s%s%s\n", \
-				display_manager, display_unit, display_status, tab, normalized_unit_name, tab, manager
+				display_manager, display_unit, display_status, tab, unit_name, tab, manager
 		}
 	'
 }
@@ -88,31 +110,27 @@ format_units() {
 get_units() {
 	manager=$1
 
-	running_units "$manager" |
-		sort -u -t "$tab" -k1,1 |
-		format_units "$manager"
-}
-
-get_unit_files() {
-	manager=$1
-
-	unit_files "$manager" |
-		sort -u -t "$tab" -k1,1 |
-		format_units "$manager"
-}
-
-all_units() {
 	case "$get_units_strategy" in
 		files)
-			{ get_unit_files user; get_unit_files system; }
+			unit_files "$manager"
 			;;
 		units)
-			{ get_units user; get_units system; }
+			running_units "$manager"
 			;;
 		*)
-			{ get_units user; get_units system; get_unit_files user; get_unit_files system; }
+			merged_units "$manager"
 			;;
-	esac
+	esac |
+		sort -u -t "$tab" -k1,1 |
+		format_units "$manager"
+}
+
+# ListUnitFiles can take around a second, so query both managers at once.
+all_units() {
+	get_units system >"$menu_dir/system" &
+	get_units user
+	wait "$!"
+	cat "$menu_dir/system"
 }
 
 enable_key="Alt+e"
@@ -128,8 +146,7 @@ stop
 status
 restart
 tail
-boot_logs
-list_actions"
+boot_logs"
 
 select_action() {
 	# shellcheck disable=SC2086
@@ -148,7 +165,8 @@ run_systemctl() {
 		system)
 			case "$verb" in
 				enable|disable|stop|restart|reload|start|mask|unmask)
-					sudo systemctl --system "$verb" "$@"
+					# shellcheck disable=SC2086
+					$sudo_command systemctl --system "$verb" "$@"
 					;;
 				*)
 					systemctl --system "$verb" "$@"
@@ -160,6 +178,10 @@ run_systemctl() {
 			return 1
 			;;
 	esac
+}
+
+can_read_system_journal() {
+	journalctl --system --quiet --lines=0 >/dev/null 2>&1
 }
 
 run_journalctl() {
@@ -178,7 +200,11 @@ run_journalctl() {
 			set -- journalctl --user-unit="$unit_name" "$@"
 			;;
 		system)
-			set -- sudo journalctl --unit="$unit_name" "$@"
+			set -- journalctl --unit="$unit_name" "$@"
+			if ! can_read_system_journal; then
+				# shellcheck disable=SC2086
+				set -- $sudo_command "$@"
+			fi
 			;;
 		*)
 			printf 'Unknown manager: %s\n' "$manager" >&2
@@ -312,13 +338,17 @@ run_action_with_output() {
 }
 
 select_service_and_act() {
-	menu_entries_file=$(mktemp)
+	menu_dir=$(mktemp -d) || exit 1
+	menu_entries_file=$menu_dir/entries
 
-	cleanup_menu_entries_file() {
-		rm -f "$menu_entries_file"
+	cleanup_menu_dir() {
+		rm -rf "$menu_dir"
 	}
 
-	trap 'cleanup_menu_entries_file' EXIT HUP INT TERM
+	trap 'cleanup_menu_dir' EXIT
+	trap 'exit 129' HUP
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
 
 	# shellcheck disable=SC2086
 	result=$(all_units |
@@ -376,6 +406,9 @@ select_service_and_act() {
 	IFS="$tab" read -r _display_name service_name manager <<EOF
 $selection_line
 EOF
+
+	# launch_in_terminal replaces this process, which skips the EXIT trap.
+	cleanup_menu_dir
 
 	if [ -z "$service_name" ] || [ -z "$manager" ]; then
 		printf 'Unable to parse selection.\n' >&2
