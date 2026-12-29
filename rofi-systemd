@@ -1,6 +1,7 @@
 #!/usr/bin/env sh
 
 term=${ROFI_SYSTEMD_TERM-urxvt -e}
+log_viewer=${ROFI_SYSTEMD_LOG_VIEWER-}
 default_action=${ROFI_SYSTEMD_DEFAULT_ACTION-list_actions}
 rofi_command=${ROFI_SYSTEMD_ROFI_COMMAND-"rofi $@ -dmenu -i -p"}
 truncate_length=${ROFI_SYSTEMD_TRUNCATE_LENGTH-60}
@@ -162,22 +163,34 @@ run_systemctl() {
 }
 
 run_journalctl() {
+	use_exec=0
+	if [ "$1" = --exec ]; then
+		use_exec=1
+		shift
+	fi
+
 	manager=$1
 	unit_name=$2
 	shift 2
 
 	case "$manager" in
 		user)
-			journalctl --user-unit="$unit_name" "$@"
+			set -- journalctl --user-unit="$unit_name" "$@"
 			;;
 		system)
-			sudo journalctl --unit="$unit_name" "$@"
+			set -- sudo journalctl --unit="$unit_name" "$@"
 			;;
 		*)
 			printf 'Unknown manager: %s\n' "$manager" >&2
 			return 1
 			;;
 	esac
+
+	if [ "$use_exec" = 1 ]; then
+		exec "$@"
+	fi
+
+	"$@"
 }
 
 execute_action() {
@@ -210,10 +223,83 @@ launch_in_terminal() {
 		"$action" "$service_name" "$manager"
 }
 
+has_log_viewer() {
+	case "$log_viewer" in
+		*[![:space:]]*)
+			return 0
+			;;
+		*)
+			return 1
+			;;
+	esac
+}
+
+pipe_to_log_viewer() {
+	(
+		case "$action" in
+			tail)
+				journal_flag=-f
+				;;
+			boot_logs)
+				journal_flag=--boot
+				;;
+			*)
+				printf 'Unknown log action: %s\n' "$action" >&2
+				exit 1
+				;;
+		esac
+
+		fifo_dir=$(mktemp -d) || exit 1
+		fifo=$fifo_dir/logs
+		producer_pid=
+
+		cleanup_log_viewer() {
+			if [ -n "$producer_pid" ]; then
+				if kill "$producer_pid" 2>/dev/null; then
+					wait "$producer_pid" 2>/dev/null || true
+				fi
+				producer_pid=
+			fi
+			if [ -n "$fifo_dir" ]; then
+				rm -rf "$fifo_dir"
+				fifo_dir=
+			fi
+		}
+
+		trap 'cleanup_log_viewer' EXIT
+		trap 'cleanup_log_viewer; exit 129' HUP
+		trap 'cleanup_log_viewer; exit 130' INT
+		trap 'cleanup_log_viewer; exit 143' TERM
+
+		mkfifo "$fifo" || exit 1
+
+		(
+			exec >"$fifo"
+			run_journalctl --exec "$manager" "$service_name" "$journal_flag"
+		) &
+		producer_pid=$!
+
+		viewer_status=0
+		sh -c -- "$log_viewer" <"$fifo" || viewer_status=$?
+
+		cleanup_log_viewer
+		exit "$viewer_status"
+	)
+}
+
 run_action_with_output() {
 	if [ -z "${ROFI_SYSTEMD_FORCE_INLINE-}" ] && [ ! -t 1 ]; then
 		launch_in_terminal
 	fi
+
+	case "$action" in
+		tail|boot_logs)
+			if has_log_viewer; then
+				pipe_to_log_viewer
+				return
+			fi
+			;;
+	esac
 
 	case "$action" in
 		tail)
