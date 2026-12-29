@@ -124,8 +124,22 @@ EOF
 cat >"$BIN_DIR/journalctl" <<'EOF'
 #!/bin/sh
 set -eu
+if [ "$*" = "--system --quiet --lines=0" ]; then
+  [ -n "${TEST_JOURNAL_READABLE-}" ]
+  exit
+fi
 printf '%s\n' "$*" >>"$TEST_LOG_DIR/journalctl.log"
+if [ -n "${TEST_JOURNALCTL_PID_FILE-}" ]; then
+  printf '%s\n' "$$" >"$TEST_JOURNALCTL_PID_FILE"
+fi
 printf 'journal for %s\n' "$*"
+if [ -n "${TEST_JOURNALCTL_BLOCK_ON_FOLLOW-}" ]; then
+  case " $* " in
+    *" -f "*)
+      exec sleep 60
+      ;;
+  esac
+fi
 EOF
 
 cat >"$BIN_DIR/sudo" <<'EOF'
@@ -137,7 +151,24 @@ EOF
 
 cat >"$BIN_DIR/less" <<'EOF'
 #!/bin/sh
+printf '%s\n' "$*" >>"$TEST_LOG_DIR/less.log"
 cat >/dev/null
+EOF
+
+cat >"$BIN_DIR/fake-viewer" <<'EOF'
+#!/bin/sh
+{
+  printf 'argc: %s\n' "$#"
+  for arg in "$@"; do
+    printf 'arg: %s\n' "$arg"
+  done
+  if [ -n "${TEST_VIEWER_EXIT_AFTER_FIRST_LINE-}" ]; then
+    IFS= read -r line || true
+    printf '%s\n' "$line"
+  else
+    cat
+  fi
+} >"$TEST_LOG_DIR/viewer.log"
 EOF
 
 cat >"$BIN_DIR/fake-term" <<'EOF'
@@ -159,15 +190,20 @@ reset_state() {
   : >"$LOG_DIR/rofi-stdin.log"
   : >"$LOG_DIR/systemctl.log"
   : >"$LOG_DIR/journalctl.log"
+  : >"$LOG_DIR/less.log"
   : >"$LOG_DIR/sudo.log"
   : >"$LOG_DIR/term.log"
+  : >"$LOG_DIR/viewer.log"
   rm -f "$STATE_DIR/rofi-count"
-  rm -f "$STATE_DIR"/busctl-* "$STATE_DIR"/release-*
+  rm -f "$STATE_DIR"/busctl-* "$STATE_DIR"/journalctl-* "$STATE_DIR"/release-*
   unset TEST_ROFI_RESPONSE_1 TEST_ROFI_RESPONSE_2 TEST_ROFI_EXIT_CODE_1 TEST_ROFI_EXIT_CODE_2
   unset TEST_BUSCTL_USER_UNIT_FILES_JSON TEST_BUSCTL_SYSTEM_UNIT_FILES_JSON
   unset TEST_BUSCTL_USER_UNITS_JSON TEST_BUSCTL_SYSTEM_UNITS_JSON
   unset TEST_BUSCTL_BLOCK_SCOPE TEST_BUSCTL_BLOCK_STARTED_FILE TEST_BUSCTL_RELEASE_FILE
+  unset TEST_JOURNALCTL_BLOCK_ON_FOLLOW TEST_JOURNALCTL_PID_FILE TEST_VIEWER_EXIT_AFTER_FIRST_LINE
   unset ROFI_SYSTEMD_DEFAULT_ACTION ROFI_SYSTEMD_FORCE_INLINE ROFI_SYSTEMD_GET_UNITS_STRATEGY
+  unset TEST_JOURNAL_READABLE
+  unset ROFI_SYSTEMD_LOG_VIEWER ROFI_SYSTEMD_SUDO
   unset ROFI_SYSTEMD_MANAGER_COLUMN_WIDTH ROFI_SYSTEMD_STATUS_COLUMN_WIDTH ROFI_SYSTEMD_TERM
   unset ROFI_SYSTEMD_TRUNCATE_LENGTH ROFI_SYSTEMD_UNIT_COLUMN_WIDTH
 }
@@ -253,6 +289,17 @@ test_selection_uses_full_unit_name() {
   assert_contains "$LOG_DIR/systemctl.log" "--system status --no-pager -- very-long-unit-name-that-would-have-been-truncated-by-the-old-script.service"
 }
 
+test_selection_preserves_escaped_unit_names() {
+  reset_state
+  export ROFI_SYSTEMD_DEFAULT_ACTION=status
+  export TEST_BUSCTL_SYSTEM_UNITS_JSON='{"type":"a(ssssssouso)","data":[[["demo@a\\x2db.service","","loaded","active"]]]}'
+  export TEST_ROFI_RESPONSE_1=0
+
+  run_inline
+
+  assert_contains "$LOG_DIR/systemctl.log" '-- demo@a\x2db.service'
+}
+
 test_unit_file_display_uses_basename_only() {
   reset_state
   export ROFI_SYSTEMD_GET_UNITS_STRATEGY=files
@@ -299,6 +346,27 @@ test_default_status_column_does_not_truncate_known_statuses() {
   assert_not_contains "$LOG_DIR/rofi-stdin.log" "(enabled-runt...)"
 }
 
+test_all_strategy_joins_units_with_unit_files() {
+  reset_state
+  export ROFI_SYSTEMD_UNIT_COLUMN_WIDTH=16
+  export TEST_BUSCTL_SYSTEM_UNITS_JSON='{"type":"a(ssssssouso)","data":[[["demo.service","","loaded","active"],["getty@tty1.service","","loaded","active"],["missing.service","","not-found","inactive"],["dev-sda.device","","loaded","active"]]]}'
+  export TEST_BUSCTL_SYSTEM_UNIT_FILES_JSON='{"type":"a(ss)","data":[[["/etc/systemd/system/demo.service","enabled"],["/etc/systemd/system/getty@.service","enabled"],["/etc/systemd/system/idle.service","disabled"]]]}'
+  export TEST_ROFI_RESPONSE_1=1
+  export TEST_ROFI_RESPONSE_2=status
+
+  run_inline
+
+  local entries
+  entries=$(sed -n '/^=== invocation 1/,/^=== invocation 2/{/^===/d;s/ *$//;p}' "$LOG_DIR/rofi-stdin.log")
+  if [ "$entries" != "[system] demo.service     (active/enabled)
+[system] getty@tty1.se... (active)
+[system] idle.service     (disabled)" ]; then
+    printf 'unexpected menu entries:\n%s\n' "$entries" >&2
+    exit 1
+  fi
+  assert_contains "$LOG_DIR/systemctl.log" "--system status --no-pager -- getty@tty1.service"
+}
+
 test_system_status_avoids_sudo() {
   reset_state
   run_inline --run-action status demo.service system
@@ -312,6 +380,14 @@ test_restart_uses_sudo_then_status() {
   run_inline --run-action restart demo.service system
 
   assert_contains "$LOG_DIR/sudo.log" "systemctl --system restart -- demo.service"
+  assert_contains "$LOG_DIR/systemctl.log" "--system status --no-pager -- demo.service"
+}
+
+test_start_uses_sudo_then_status() {
+  reset_state
+  run_inline --run-action start demo.service system
+
+  assert_contains "$LOG_DIR/sudo.log" "systemctl --system start -- demo.service"
   assert_contains "$LOG_DIR/systemctl.log" "--system status --no-pager -- demo.service"
 }
 
@@ -333,12 +409,150 @@ test_user_tail_uses_user_unit_flag() {
   assert_contains "$LOG_DIR/journalctl.log" "--user-unit=demo.service -f"
 }
 
+test_log_viewer_gets_logs_only() {
+  reset_state
+  export ROFI_SYSTEMD_LOG_VIEWER="fake-viewer -q"
+  run_inline --run-action tail demo.service user
+  assert_contains "$LOG_DIR/viewer.log" "arg: -q"
+  assert_contains "$LOG_DIR/viewer.log" "journal for --user-unit=demo.service -f"
+  assert_empty "$LOG_DIR/less.log"
+
+  reset_state
+  export ROFI_SYSTEMD_LOG_VIEWER="fake-viewer -q"
+  run_inline --run-action boot_logs demo.service user
+  assert_contains "$LOG_DIR/viewer.log" "arg: -q"
+  assert_contains "$LOG_DIR/viewer.log" "journal for --user-unit=demo.service --boot"
+  assert_empty "$LOG_DIR/less.log"
+
+  reset_state
+  export ROFI_SYSTEMD_LOG_VIEWER="fake-viewer -q"
+  run_inline --run-action boot_logs demo.service system
+  assert_contains "$LOG_DIR/sudo.log" "journalctl --unit=demo.service --boot"
+  assert_contains "$LOG_DIR/viewer.log" "journal for --unit=demo.service --boot"
+  assert_empty "$LOG_DIR/less.log"
+
+  reset_state
+  export ROFI_SYSTEMD_LOG_VIEWER=fake-viewer
+  run_inline --run-action status demo.service user
+  assert_empty "$LOG_DIR/viewer.log"
+  assert_contains "$LOG_DIR/less.log" "-R"
+}
+
+test_log_viewer_supports_shell_quoting_and_pipelines() {
+  reset_state
+  export ROFI_SYSTEMD_LOG_VIEWER="fake-viewer -q -m 'hello world'"
+  run_inline --run-action boot_logs demo.service user
+  assert_contains "$LOG_DIR/viewer.log" "argc: 3"
+  assert_contains "$LOG_DIR/viewer.log" "arg: -q"
+  assert_contains "$LOG_DIR/viewer.log" "arg: -m"
+  assert_contains "$LOG_DIR/viewer.log" "arg: hello world"
+  assert_contains "$LOG_DIR/viewer.log" "journal for --user-unit=demo.service --boot"
+
+  reset_state
+  export ROFI_SYSTEMD_LOG_VIEWER="sed 's/journal/piped/' | fake-viewer"
+  run_inline --run-action boot_logs demo.service user
+  assert_contains "$LOG_DIR/viewer.log" "piped for --user-unit=demo.service --boot"
+}
+
+test_log_viewer_whitespace_falls_back_to_default() {
+  reset_state
+  export ROFI_SYSTEMD_LOG_VIEWER="   "
+  run_inline --run-action boot_logs demo.service user
+  assert_contains "$LOG_DIR/less.log" "-R"
+  assert_empty "$LOG_DIR/viewer.log"
+
+  reset_state
+  export ROFI_SYSTEMD_LOG_VIEWER="   "
+  run_inline --run-action tail demo.service user
+  assert_contains "$LOG_DIR/journalctl.log" "--user-unit=demo.service -f"
+  assert_empty "$LOG_DIR/less.log"
+  assert_empty "$LOG_DIR/viewer.log"
+}
+
+test_log_viewer_tail_exits_when_viewer_quits() {
+  local pid_file="$STATE_DIR/journalctl-pid"
+
+  reset_state
+  export TEST_JOURNALCTL_BLOCK_ON_FOLLOW=1
+  export TEST_JOURNALCTL_PID_FILE="$pid_file"
+  export TEST_VIEWER_EXIT_AFTER_FIRST_LINE=1
+  export ROFI_SYSTEMD_LOG_VIEWER=fake-viewer
+
+  run_inline --run-action tail demo.service user
+
+  assert_contains "$LOG_DIR/viewer.log" "journal for --user-unit=demo.service -f"
+  wait_for_nonempty_file "$pid_file"
+  local journalctl_pid
+  journalctl_pid=$(cat "$pid_file")
+  if kill -0 "$journalctl_pid" 2>/dev/null; then
+    echo "expected journalctl tail producer $journalctl_pid to be terminated" >&2
+    kill "$journalctl_pid" 2>/dev/null || true
+    exit 1
+  fi
+}
+
+test_log_viewer_propagates_exit_status() {
+  reset_state
+  export ROFI_SYSTEMD_LOG_VIEWER="exit 7"
+
+  local status=0
+  run_inline --run-action boot_logs demo.service user || status=$?
+  if [ "$status" -ne 7 ]; then
+    echo "expected exit status 7 from log viewer, got $status" >&2
+    exit 1
+  fi
+}
+
+test_sudo_command_can_be_replaced_or_disabled() {
+  reset_state
+  export ROFI_SYSTEMD_SUDO="env DEMO=1"
+  run_inline --run-action restart demo.service system
+  assert_contains "$LOG_DIR/systemctl.log" "--system restart -- demo.service"
+  assert_empty "$LOG_DIR/sudo.log"
+
+  reset_state
+  export ROFI_SYSTEMD_SUDO=
+  run_inline --run-action restart demo.service system
+  assert_contains "$LOG_DIR/systemctl.log" "--system restart -- demo.service"
+  assert_empty "$LOG_DIR/sudo.log"
+}
+
+test_system_logs_use_sudo_only_when_unreadable() {
+  reset_state
+  run_inline --run-action boot_logs demo.service system
+  assert_contains "$LOG_DIR/sudo.log" "journalctl --unit=demo.service --boot"
+
+  reset_state
+  export TEST_JOURNAL_READABLE=1
+  run_inline --run-action boot_logs demo.service system
+  assert_contains "$LOG_DIR/journalctl.log" "--unit=demo.service --boot"
+  assert_empty "$LOG_DIR/sudo.log"
+}
+
 test_non_tty_relaunches_through_terminal_command() {
   reset_state
   export ROFI_SYSTEMD_TERM=fake-term
   "$TEST_SHELL" "$SCRIPT_UNDER_TEST" --run-action status demo.service system >/dev/null
 
   assert_contains "$LOG_DIR/term.log" "$SCRIPT_UNDER_TEST --run-action status demo.service system"
+}
+
+test_terminal_relaunch_leaves_no_temp_files() {
+  local temp_dir="$STATE_DIR/temp"
+
+  reset_state
+  mkdir "$temp_dir"
+  export ROFI_SYSTEMD_TERM=fake-term
+  export ROFI_SYSTEMD_DEFAULT_ACTION=status
+  export TEST_BUSCTL_SYSTEM_UNIT_FILES_JSON='{"type":"a(ss)","data":[[["demo.service","enabled"]]]}'
+  export TEST_ROFI_RESPONSE_1=0
+  TMPDIR="$temp_dir" "$TEST_SHELL" "$SCRIPT_UNDER_TEST" >/dev/null
+
+  assert_contains "$LOG_DIR/term.log" "--run-action status demo.service system"
+  if ! rmdir "$temp_dir"; then
+    ls -A "$temp_dir" >&2
+    exit 1
+  fi
 }
 
 test_rofi_starts_before_unit_enumeration_finishes() {
@@ -369,14 +583,25 @@ test_rofi_starts_before_unit_enumeration_finishes() {
 }
 
 test_selection_uses_full_unit_name
+test_selection_preserves_escaped_unit_names
 test_unit_file_display_uses_basename_only
 test_menu_uses_fixed_width_columns
 test_default_status_column_does_not_truncate_known_statuses
+test_all_strategy_joins_units_with_unit_files
 test_system_status_avoids_sudo
 test_restart_uses_sudo_then_status
+test_start_uses_sudo_then_status
 test_unit_list_shows_bindings
 test_user_tail_uses_user_unit_flag
+test_log_viewer_gets_logs_only
+test_log_viewer_supports_shell_quoting_and_pipelines
+test_log_viewer_whitespace_falls_back_to_default
+test_log_viewer_tail_exits_when_viewer_quits
+test_log_viewer_propagates_exit_status
+test_sudo_command_can_be_replaced_or_disabled
+test_system_logs_use_sudo_only_when_unreadable
 test_non_tty_relaunches_through_terminal_command
+test_terminal_relaunch_leaves_no_temp_files
 test_rofi_starts_before_unit_enumeration_finishes
 
 echo "ok"
