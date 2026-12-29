@@ -399,7 +399,7 @@ test_unit_list_shows_bindings() {
 
   run_inline
 
-  assert_contains "$LOG_DIR/rofi.log" "Alt+e&#160;enable   Alt+d&#160;disable   Alt+k&#160;stop   Alt+r&#160;restart   Alt+t&#160;tail   Alt+l&#160;boot_logs"
+  assert_contains "$LOG_DIR/rofi.log" $'Alt+e\302\240enable   Alt+d\302\240disable   Alt+k\302\240stop   Alt+r\302\240restart   Alt+t\302\240tail   Alt+l\302\240boot_logs'
 }
 
 test_user_tail_uses_user_unit_flag() {

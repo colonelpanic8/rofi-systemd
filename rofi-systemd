@@ -141,9 +141,10 @@ tail_key="Alt+t"
 boot_logs_key="Alt+l"
 
 # Non-breaking spaces keep each key beside its action when rofi wraps the line.
-bindings_help="Act immediately:  $enable_key&#160;enable   $disable_key&#160;disable   \
-$stop_key&#160;stop   $restart_key&#160;restart   $tail_key&#160;tail   \
-$boot_logs_key&#160;boot_logs"
+nbsp=$(printf '\302\240')
+bindings_help="Act immediately:  $enable_key${nbsp}enable   $disable_key${nbsp}disable   \
+$stop_key${nbsp}stop   $restart_key${nbsp}restart   $tail_key${nbsp}tail   \
+$boot_logs_key${nbsp}boot_logs"
 
 all_actions="enable
 disable
