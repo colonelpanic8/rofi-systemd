@@ -430,15 +430,18 @@ test_running_unit_menu() {
 ActiveState=active
 SubState=running
 UnitFileState=enabled
-Description=Demo <a=b> & co
+Description=Demo <a=b> & co=
 CanStart=yes
 CanStop=yes
 Result=success
-ActiveEnterTimestamp=Tue 2026-12-22 12:07:02 GMT'
+ActiveEnterTimestamp=Tue 2026-12-22 12:07:02 GMT
+InactiveEnterTimestamp=Mon 2026-12-21 09:00:00 GMT'
   assert_actions_offered "status disable stop restart tail boot_logs"
 
-  assert_contains "$LOG_DIR/rofi.log" "[system] demo.service: Demo &lt;a=b&gt; &amp; co"
+  assert_contains "$LOG_DIR/rofi.log" "[system] demo.service: Demo &lt;a=b&gt; &amp; co="
   assert_contains "$LOG_DIR/rofi.log" "active (running) since Tue 2026-12-22 12:07:02 GMT"
+  assert_not_contains "$LOG_DIR/rofi.log" "Mon 2026-12-21 09:00:00 GMT"
+  assert_contains "$LOG_DIR/rofi.log" "enabled"
   assert_empty "$LOG_DIR/sudo.log"
 }
 
@@ -450,10 +453,12 @@ SubState=failed
 UnitFileState=disabled
 CanStart=yes
 CanStop=yes
-Result=exit-code'
+Result=exit-code
+InactiveEnterTimestamp=Tue 2026-12-22 13:00:00 GMT'
   assert_actions_offered "status enable start tail boot_logs"
 
-  assert_contains "$LOG_DIR/rofi.log" "failed (failed, exit-code)"
+  assert_not_contains "$LOG_DIR/rofi.log" "[system] demo.service:"
+  assert_contains "$LOG_DIR/rofi.log" "failed (failed, exit-code) since Tue 2026-12-22 13:00:00 GMT"
 }
 
 test_masked_unit_menu() {
@@ -462,9 +467,59 @@ test_masked_unit_menu() {
 ActiveState=inactive
 SubState=dead
 UnitFileState=masked
+Description=demo.service
 CanStart=no
-CanStop=no'
+CanStop=yes'
   assert_actions_offered "status tail boot_logs"
+
+  assert_not_contains "$LOG_DIR/rofi.log" "[system] demo.service:"
+  assert_contains "$LOG_DIR/rofi.log" "masked"
+}
+
+test_unit_state_edge_cases() {
+  reset_state
+  export TEST_SYSTEMCTL_SHOW='LoadState=loaded
+ActiveState=active
+SubState=running
+UnitFileState=transient
+Description=Transient scope
+CanStart=no
+CanStop=yes
+Result=success'
+  assert_actions_offered "status stop tail boot_logs"
+
+  reset_state
+  export TEST_SYSTEMCTL_SHOW='LoadState=bad-setting
+ActiveState=inactive
+SubState=dead
+UnitFileState=enabled-runtime
+CanStart=yes
+CanStop=yes'
+  assert_actions_offered "status enable disable start tail boot_logs"
+  assert_contains "$LOG_DIR/rofi.log" "enabled-runtime (bad-setting)"
+
+  reset_state
+  export TEST_BUSCTL_USER_UNIT_FILES_JSON='{"type":"a(ss)","data":[[["user-demo.service","static"]]]}'
+  export TEST_ROFI_RESPONSE_1=0
+  export TEST_ROFI_RESPONSE_2=status
+  export TEST_SYSTEMCTL_SHOW='LoadState=loaded
+ActiveState=active
+SubState=exited
+UnitFileState=static
+Description=One-shot task
+CanStart=yes
+CanStop=no'
+  run_inline
+
+  assert_contains "$LOG_DIR/systemctl.log" "--user show "
+  assert_contains "$LOG_DIR/rofi.log" "[user] user-demo.service: One-shot task"
+  local offered
+  offered=$(sed '1,/^=== invocation 2 ===$/d' "$LOG_DIR/rofi-stdin.log" | xargs)
+  if [ "$offered" != "status tail boot_logs" ]; then
+    echo "expected actions: status tail boot_logs" >&2
+    echo "offered actions:  $offered" >&2
+    exit 1
+  fi
 }
 
 test_unknown_state_offers_everything() {
@@ -667,6 +722,7 @@ test_unit_list_shows_bindings
 test_running_unit_menu
 test_failed_unit_menu
 test_masked_unit_menu
+test_unit_state_edge_cases
 test_unknown_state_offers_everything
 test_user_tail_uses_user_unit_flag
 test_log_viewer_gets_logs_only
