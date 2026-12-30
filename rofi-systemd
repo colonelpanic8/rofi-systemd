@@ -28,7 +28,7 @@ newline='
 '
 tab=$(printf '\t')
 script_dir=$(CDPATH=; cd -- "$(dirname -- "$0")" && pwd)
-script_path=$script_dir/$(basename -- "$0")
+script_path=$script_dir/rofi-systemd
 
 call_systemd_dbus() {
 	scope=$1
@@ -39,7 +39,7 @@ call_systemd_dbus() {
 
 usage() {
 	cat <<EOF
-Usage: $(basename -- "$0") [OPTION]... [ACTION] [ROFI-OPTION]... [-- SYSTEMCTL-ARG...]
+Usage: rofi-systemd [OPTION]... [ACTION] [ROFI-OPTION]... [-- SYSTEMCTL-ARG...]
 
 Control systemd units from a rofi menu.
 
@@ -60,9 +60,9 @@ The first option that isn't listed above, and all that follow it, go to rofi.
 Arguments after -- go to systemctl, or to journalctl for tail and boot_logs.
 
 Examples:
-  $(basename -- "$0") --user restart         Restart user units
-  $(basename -- "$0") --state failed         List failed units
-  $(basename -- "$0") status -- --lines=100  Show a status with 100 log lines
+  rofi-systemd --user restart         Restart user units
+  rofi-systemd --state failed         List failed units
+  rofi-systemd status -- --lines=100  Show a status with 100 log lines
 EOF
 }
 
