@@ -1,19 +1,34 @@
 #!/usr/bin/env sh
 
+# Nothing here relies on globbing, but settings and unit lists are word-split.
+set -f
+
 term=${ROFI_SYSTEMD_TERM-urxvt -e}
 log_viewer=${ROFI_SYSTEMD_LOG_VIEWER-}
 default_action=${ROFI_SYSTEMD_DEFAULT_ACTION-list_actions}
-rofi_command=${ROFI_SYSTEMD_ROFI_COMMAND-"rofi $@ -dmenu -i -p"}
 truncate_length=${ROFI_SYSTEMD_TRUNCATE_LENGTH-60}
 get_units_strategy=${ROFI_SYSTEMD_GET_UNITS_STRATEGY-all}
 manager_column_width=${ROFI_SYSTEMD_MANAGER_COLUMN_WIDTH-8}
 unit_column_width=${ROFI_SYSTEMD_UNIT_COLUMN_WIDTH-$truncate_length}
 status_column_width=${ROFI_SYSTEMD_STATUS_COLUMN_WIDTH-30}
-sudo_command=${ROFI_SYSTEMD_SUDO-sudo}
+preview_log_lines=${ROFI_SYSTEMD_PREVIEW_LOG_LINES-5}
 
+if [ "$(id -u)" -eq 0 ]; then
+	managers=system
+	sudo_command=${ROFI_SYSTEMD_SUDO-}
+else
+	managers='user system'
+	sudo_command=${ROFI_SYSTEMD_SUDO-sudo}
+fi
+
+states=
+verbose=
+rofi_args=
+newline='
+'
 tab=$(printf '\t')
 script_dir=$(CDPATH=; cd -- "$(dirname -- "$0")" && pwd)
-script_path=$script_dir/$(basename -- "$0")
+script_path=$script_dir/rofi-systemd
 
 call_systemd_dbus() {
 	scope=$1
@@ -22,41 +37,129 @@ call_systemd_dbus() {
 		org.freedesktop.systemd1.Manager "$@" --json=short
 }
 
+usage() {
+	cat <<EOF
+Usage: rofi-systemd [OPTION]... [ACTION] [ROFI-OPTION]... [-- SYSTEMCTL-ARG...]
+
+Control systemd units from a rofi menu.
+
+Options:
+  -u, --user         Only list user units
+      --system       Only list system units (also --sys)
+  -s, --state STATE  Only list units in STATE, e.g. failed (repeatable)
+  -V, --verbose      Print the commands that are run
+  -h, --help         Show this help
+
+Actions:
+  status (s), start, stop, restart (r), reload,
+  enable (en), enable_now, disable (d), disable_now, mask, unmask,
+  tail (f, follow), boot_logs (j, journal), cat (c), show, edit (ed),
+  list_actions (the default: choose from a menu)
+
+The first option that isn't listed above, and all that follow it, go to rofi.
+Arguments after -- go to systemctl, or to journalctl for tail and boot_logs.
+
+Examples:
+  rofi-systemd --user restart         Restart user units
+  rofi-systemd --state failed         List failed units
+  rofi-systemd status -- --lines=100  Show a status with 100 log lines
+EOF
+}
+
+die() {
+	printf '%s\n' "$*" >&2
+	exit 1
+}
+
+normalize_action() {
+	case "$1" in
+		s|stat) echo status ;;
+		r|re) echo restart ;;
+		en) echo enable ;;
+		d|dis) echo disable ;;
+		f|follow) echo tail ;;
+		j|journal) echo boot_logs ;;
+		c) echo cat ;;
+		ed) echo edit ;;
+		*) printf '%s\n' "$1" ;;
+	esac
+}
+
+check_action() {
+	case "$1" in
+		status|start|stop|restart|reload) ;;
+		enable|enable_now|disable|disable_now|mask|unmask) ;;
+		tail|boot_logs|cat|show|edit|list_actions) ;;
+		*) die "Unknown action: $1" ;;
+	esac
+}
+
+run_command() {
+	[ -z "$verbose" ] || printf '> %s\n' "$*" >&2
+	"$@"
+}
+
+# The functions below print tab-separated units:
+# name, load state, active state, sub state, unit file state.
+
 unit_files() {
-	call_systemd_dbus "--$1" ListUnitFiles | jq -r '.data[][] | [(.[0] | sub(".*/"; "")), .[1]] | join("\t")'
+	call_systemd_dbus "--$1" ListUnitFiles |
+		jq -r '.data[][] | [(.[0] | sub(".*/"; "")), "", "", "", .[1]] | join("\t")'
 }
 
 running_units() {
-	call_systemd_dbus "--$1" ListUnits | jq -r '.data[][] | [.[0], .[3]] | join("\t")'
-}
-
-# Like running_units, without entries that no action applies to: devices, and
-# units that are only referenced by others.
-actionable_running_units() {
 	call_systemd_dbus "--$1" ListUnits |
-		jq -r '.data[][] | select(.[2] != "not-found" and (.[0] | endswith(".device") | not)) | [.[0], .[3]] | join("\t")'
+		jq -r '.data[][] | [.[0], .[2], .[3], .[4], ""] | join("\t")'
 }
 
 # ListUnits lacks units that aren't loaded, and ListUnitFiles lacks template
-# instances and runtime state, so join the two.
+# instances and runtime state, so join the two. Devices, and units that are only
+# referenced by others, are left out since no action applies to them.
 merged_units() {
 	{
-		actionable_running_units "$1" | sed 's/^/active	/'
-		unit_files "$1" | sed 's/^/file	/'
+		running_units "$1"
+		unit_files "$1"
 	} | awk -F "$tab" -v OFS="$tab" '
-		$2 ~ /@\.[^.]+$/ { next }
-		{ seen[$2] = 1 }
-		$1 == "active" { active[$2] = $3 }
-		$1 == "file" { file[$2] = $3 }
+		$2 == "not-found" || $1 ~ /\.device$/ { next }
+		{ seen[$1] = 1 }
+		$2 != "" { runtime[$1] = $2 OFS $3 OFS $4 }
+		$5 != "" { file[$1] = $5 }
 		END {
 			for (unit in seen) {
-				separator = (unit in active) && (unit in file) ? "/" : ""
-				print unit, active[unit] separator file[unit]
+				print unit, ((unit in runtime) ? runtime[unit] : OFS OFS), file[unit]
 			}
 		}
 	'
 }
 
+fetch_units() {
+	case "$get_units_strategy" in
+		files) unit_files "$1" ;;
+		units) running_units "$1" ;;
+		*) merged_units "$1" ;;
+	esac | awk -F "$tab" -v OFS="$tab" '
+		seen[$1]++ { next }
+		{ rank = 4 }
+		$1 ~ /\.service$/ { rank = 1 }
+		$1 ~ /\.timer$/ { rank = 2 }
+		$1 ~ /\.socket$/ { rank = 3 }
+		{ print rank, $0 }
+	' | LC_ALL=C sort -t "$tab" -k1,1n -k2,2f | cut -f2-
+}
+
+filter_units() {
+	awk -F "$tab" -v states="$states" '
+		BEGIN {
+			count = split(states, names, " ")
+			for (i = 1; i <= count; i++) {
+				wanted[names[i]] = 1
+			}
+		}
+		!count || ($2 in wanted) || ($3 in wanted) || ($4 in wanted) || ($5 in wanted)
+	'
+}
+
+# Prints the menu line, unit, manager and rofi row flag of each unit.
 format_units() {
 	manager=$1
 
@@ -96,41 +199,46 @@ format_units() {
 
 		{
 			unit_name = $1
-			unit_status = $2
+			unit_status = $3 ($3 != "" && $5 != "" ? "/" : "") $5
+
+			row_flag = ""
+			if ($3 == "failed" || $2 == "bad-setting" || $2 == "error") {
+				row_flag = "urgent"
+			} else if ($3 == "active" || $3 == "reloading" || $3 == "refreshing") {
+				row_flag = "active"
+			}
+
 			display_manager = fit_column("[" manager "]", manager_column_width)
 			display_unit = fit_column(unit_name, unit_column_width)
 			display_status = fit_column("(" unit_status ")", status_column_width)
 
-			printf "%s %s %s%s%s%s%s\n", \
-				display_manager, display_unit, display_status, tab, unit_name, tab, manager
+			printf "%s %s %s%s%s%s%s%s%s\n", \
+				display_manager, display_unit, display_status, \
+				tab, unit_name, tab, manager, tab, row_flag
 		}
 	'
 }
 
-get_units() {
-	manager=$1
-
-	case "$get_units_strategy" in
-		files)
-			unit_files "$manager"
-			;;
-		units)
-			running_units "$manager"
-			;;
-		*)
-			merged_units "$manager"
-			;;
-	esac |
-		sort -u -t "$tab" -k1,1 |
-		format_units "$manager"
+# ListUnitFiles can take around a second, so query the managers at once.
+all_units() {
+	for manager in $managers; do
+		[ ! -f "$menu_dir/$manager.units" ] || continue
+		fetch_units "$manager" >"$menu_dir/$manager.units" &
+		eval "${manager}_pid=\$!"
+	done
+	for manager in $managers; do
+		eval "pid=\${${manager}_pid-}"
+		[ -z "$pid" ] || wait "$pid"
+		filter_units <"$menu_dir/$manager.units" | format_units "$manager"
+	done
 }
 
-# ListUnitFiles can take around a second, so query both managers at once.
-all_units() {
-	get_units system >"$menu_dir/system" &
-	get_units user
-	wait "$!"
-	cat "$menu_dir/system"
+# rofi takes row options after a NUL, which not every awk can print.
+rofi_rows() {
+	awk -F "$tab" '
+		$4 == "" { print $1; next }
+		{ printf "%s\001%s\037true\n", $1, $4 }
+	' | tr '\001' '\000'
 }
 
 enable_key="Alt+e"
@@ -139,21 +247,29 @@ stop_key="Alt+k"
 restart_key="Alt+r"
 tail_key="Alt+t"
 boot_logs_key="Alt+l"
+cat_key="Alt+c"
+states_key="Alt+s"
+daemon_reload_key="Alt+m"
 
 # Non-breaking spaces keep each key beside its action when rofi wraps the line.
 nbsp=$(printf '\302\240')
 bindings_help="Act immediately:  $enable_key${nbsp}enable   $disable_key${nbsp}disable   \
 $stop_key${nbsp}stop   $restart_key${nbsp}restart   $tail_key${nbsp}tail   \
-$boot_logs_key${nbsp}boot_logs"
+$boot_logs_key${nbsp}boot_logs   $cat_key${nbsp}cat
+Shift+Enter${nbsp}mark   $states_key${nbsp}filter${nbsp}states   \
+$daemon_reload_key${nbsp}daemon_reload"
+
+# Some themes leave out the message.
+message_theme='mainbox { children: [ inputbar, message, listview ]; }'
 
 load_unit_state() {
 	load_state='' active_state='' sub_state='' unit_file_state='' description=''
-	can_start='' can_stop='' unit_result='' active_since='' inactive_since=''
+	can_start='' can_stop='' can_reload='' unit_result='' active_since='' inactive_since=''
 
 	# Fails for template units, which have no state of their own.
 	unit_properties=$(run_systemctl "$manager" show \
 		-p LoadState,ActiveState,SubState,UnitFileState,Description \
-		-p CanStart,CanStop,Result,ActiveEnterTimestamp,InactiveEnterTimestamp \
+		-p CanStart,CanStop,CanReload,Result,ActiveEnterTimestamp,InactiveEnterTimestamp \
 		-- "$service_name" 2>/dev/null) || return 0
 
 	while IFS= read -r line; do
@@ -169,6 +285,7 @@ load_unit_state() {
 					Description) description=$value ;;
 					CanStart) can_start=$value ;;
 					CanStop) can_stop=$value ;;
+					CanReload) can_reload=$value ;;
 					Result) unit_result=$value ;;
 					ActiveEnterTimestamp) active_since=$value ;;
 					InactiveEnterTimestamp) inactive_since=$value ;;
@@ -220,40 +337,221 @@ unit_summary() {
 }
 
 available_actions() {
+	# A template can't be started, and has no status or logs.
+	if is_template "$service_name"; then
+		printf '%s\n' cat enable disable edit mask unmask
+		return
+	fi
+
 	# First, so that a stray Enter in the menu is harmless.
 	echo status
 
 	# Without a known state, hiding an action could hide the one needed.
 	if [ -z "$active_state" ]; then
-		printf '%s\n' enable disable start stop restart tail boot_logs
+		printf '%s\n' enable enable_now disable disable_now start stop restart \
+			reload tail boot_logs cat show edit mask unmask
 		return
 	fi
 
-	case "$unit_file_state" in
-		disabled|enabled-runtime|indirect|linked|linked-runtime) echo enable ;;
-	esac
-	case "$unit_file_state" in
-		enabled|enabled-runtime|indirect|linked|linked-runtime) echo disable ;;
-	esac
 	case "$active_state" in
-		inactive|failed|deactivating)
-			[ "$can_start" != yes ] || echo start
-			;;
-		*)
-			[ "$can_stop" != yes ] || echo stop
-			[ "$can_start$can_stop" != yesyes ] || echo restart
+		inactive|failed|deactivating) running='' ;;
+		*) running=1 ;;
+	esac
+
+	case "$unit_file_state" in
+		disabled|enabled-runtime|indirect|linked|linked-runtime)
+			echo enable
+			[ -n "$running" ] || [ "$can_start" != yes ] || echo enable_now
 			;;
 	esac
-	printf '%s\n' tail boot_logs
+	case "$unit_file_state" in
+		enabled|enabled-runtime|indirect|linked|linked-runtime)
+			echo disable
+			[ -z "$running" ] || [ "$can_stop" != yes ] || echo disable_now
+			;;
+	esac
+	if [ -z "$running" ]; then
+		[ "$can_start" != yes ] || echo start
+	else
+		[ "$can_stop" != yes ] || echo stop
+		[ "$can_start$can_stop" != yesyes ] || echo restart
+		[ "$can_reload" != yes ] || echo reload
+	fi
+	printf '%s\n' tail boot_logs cat show
+	case "$load_state/$unit_file_state" in
+		*masked*) echo unmask ;;
+		*) printf '%s\n' edit mask ;;
+	esac
 }
 
-select_action() {
-	load_unit_state
+# Unlike the log actions this never asks for a password, and shows nothing if
+# the journal can't be read.
+recent_logs() {
+	case "$preview_log_lines" in
+		''|0|*[!0-9]*) return ;;
+	esac
+
+	case "$manager" in
+		user) journal_unit=--user-unit=$service_name ;;
+		*) journal_unit=--unit=$service_name ;;
+	esac
+	timeout 1 journalctl "$journal_unit" --boot --lines="$preview_log_lines" \
+		--quiet --no-pager --no-hostname 2>/dev/null |
+		jq -Rr 'if length > 120 then .[:117] + "..." else . end'
+}
+
+selection_summary() {
+	if [ "$selection_count" -gt 1 ]; then
+		printf '%s units:\n' "$selection_count"
+		printf '%s\n' "$selection" | awk '
+			NR <= 10 { printf "[%s] %s\n", $2, $1 }
+			END { if (NR > 10) printf "and %d more\n", NR - 10 }
+		'
+	elif is_template "$service_name"; then
+		printf '[%s] %s\ntemplate\n' "$manager" "$service_name"
+	else
+		unit_summary
+		logs=$(recent_logs)
+		[ -z "$logs" ] || printf '\n%s\n' "$logs"
+	fi
+}
+
+select_actions() {
+	active_state=''
+	read -r service_name manager <<EOF
+$selection
+EOF
+	if [ "$selection_count" -gt 1 ]; then
+		service_name=
+	elif ! is_template "$service_name"; then
+		load_unit_state
+	fi
 	# rofi parses -mesg as Pango markup.
-	summary=$(unit_summary | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+	summary=$(selection_summary | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
 
 	# shellcheck disable=SC2086
-	available_actions | $rofi_command "Select action: " -no-custom -mesg "$summary"
+	available_actions |
+		$rofi_command "Select action: " -no-custom -multi-select \
+			-mesg "$summary" -theme-str "$message_theme"
+}
+
+is_template() {
+	case "$1" in
+		*@.*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+# Replaces each selected template by an instance of it.
+resolve_templates() {
+	resolved=
+	# shellcheck disable=SC2086
+	set -- $selection
+	while [ $# -gt 0 ]; do
+		unit=$1
+		manager=$2
+		shift 2
+		if is_template "$unit"; then
+			unit=$(select_instance) || return 1
+		fi
+		resolved=$resolved${resolved:+$newline}$unit$tab$manager
+	done
+	selection=$resolved
+}
+
+select_instance() {
+	prefix=${unit%%@*}@
+	suffix=${unit#"$prefix"}
+
+	# shellcheck disable=SC2086
+	instance=$(
+		{
+			echo @
+			UNIT_PREFIX=$prefix UNIT_SUFFIX=$suffix awk -F "$tab" '
+				BEGIN {
+					prefix = ENVIRON["UNIT_PREFIX"]
+					suffix = ENVIRON["UNIT_SUFFIX"]
+				}
+				{
+					size = length($1) - length(prefix) - length(suffix)
+					if (size > 0 && index($1, prefix) == 1 &&
+						substr($1, length(prefix) + size + 1) == suffix) {
+						print substr($1, length(prefix) + 1, size)
+					}
+				}
+			' "$menu_dir/$manager.units"
+		} | $rofi_command "Instance of $unit: " \
+			-mesg "Type an instance name, or choose @ for the template itself." \
+			-theme-str "$message_theme"
+	) || return 1
+
+	case "$instance" in
+		'') return 1 ;;
+		@) instance= ;;
+		*[!A-Za-z0-9:_.@\\-]*) instance=$(systemd-escape -- "$instance") || return 1 ;;
+	esac
+	printf '%s\n' "$prefix$instance$suffix"
+}
+
+select_states() {
+	# shellcheck disable=SC2086
+	chosen=$(
+		{
+			echo all
+			for manager in $managers; do
+				cat "$menu_dir/$manager.units"
+			done | awk -F "$tab" -v OFS="$tab" '
+				BEGIN { split("3 4 5 2", columns, " ") }
+				{
+					split("", counted)
+					for (i = 1; i <= 4; i++) {
+						state = $columns[i]
+						if (state == "" || state in counted) {
+							continue
+						}
+						counted[state] = 1
+						count[state]++
+						if (!(state in rank) || rank[state] > i) {
+							rank[state] = i
+						}
+					}
+				}
+				END {
+					for (state in count) {
+						print rank[state], state " (" count[state] ")"
+					}
+				}
+			' | sort -t "$tab" -k1,1n -k2,2 | cut -f2-
+		} | $rofi_command "Show units in state: " -no-custom -multi-select
+	) || return 0
+
+	states=$(printf '%s\n' "$chosen" | awk '
+		$1 == "all" { all = 1 }
+		{ names = names " " $1 }
+		END { if (!all) print substr(names, 2) }
+	')
+}
+
+select_daemon_reload() {
+	case "$managers" in
+		*' '*)
+			# shellcheck disable=SC2086
+			reload_managers=$(printf '%s\n' $managers |
+				$rofi_command "Reload manager: " -no-custom -multi-select) || return 0
+			;;
+		*)
+			reload_managers=$managers
+			;;
+	esac
+
+	for manager in $reload_managers; do
+		if [ "$manager" = system ] && [ -n "$sudo_command" ] && ! has_terminal; then
+			run_in_terminal --daemon-reload system
+		else
+			run_systemctl "$manager" daemon-reload
+		fi
+	done
+	rm -f "$menu_dir"/user.units "$menu_dir"/system.units
 }
 
 run_systemctl() {
@@ -263,16 +561,16 @@ run_systemctl() {
 
 	case "$manager" in
 		user)
-			systemctl --user "$verb" "$@"
+			run_command systemctl --user "$verb" "$@"
 			;;
 		system)
 			case "$verb" in
-				enable|disable|stop|restart|reload|start|mask|unmask)
+				enable|disable|stop|restart|reload|start|mask|unmask|edit|daemon-reload)
 					# shellcheck disable=SC2086
-					$sudo_command systemctl --system "$verb" "$@"
+					run_command $sudo_command systemctl --system "$verb" "$@"
 					;;
 				*)
-					systemctl --system "$verb" "$@"
+					run_command systemctl --system "$verb" "$@"
 					;;
 			esac
 			;;
@@ -294,51 +592,89 @@ run_journalctl() {
 		shift
 	fi
 
-	manager=$1
-	unit_name=$2
-	shift 2
+	user_units=$(selected_units user)
+	system_units=$(selected_units system)
+	for unit in $user_units; do
+		set -- --user-unit="$unit" "$@"
+	done
+	for unit in $system_units; do
+		set -- --unit="$unit" "$@"
+	done
+	set -- journalctl "$@"
 
-	case "$manager" in
-		user)
-			set -- journalctl --user-unit="$unit_name" "$@"
-			;;
-		system)
-			set -- journalctl --unit="$unit_name" "$@"
-			if ! can_read_system_journal; then
-				# shellcheck disable=SC2086
-				set -- $sudo_command "$@"
-			fi
-			;;
-		*)
-			printf 'Unknown manager: %s\n' "$manager" >&2
+	if [ -n "$system_units" ] && ! can_read_system_journal; then
+		# journalctl looks for the user units of whoever runs it.
+		if [ -n "$user_units" ]; then
+			echo 'Reading user and system logs together needs access to the system' \
+				'journal, e.g. through the systemd-journal group.' >&2
 			return 1
-			;;
-	esac
+		fi
+		# shellcheck disable=SC2086
+		set -- $sudo_command "$@"
+	fi
 
 	if [ "$use_exec" = 1 ]; then
+		[ -z "$verbose" ] || printf '> %s\n' "$*" >&2
 		exec "$@"
 	fi
 
-	"$@"
+	run_command "$@"
+}
+
+selected_units() {
+	printf '%s\n' "$selection" | MANAGER=$1 awk '$2 == ENVIRON["MANAGER"] { print $1 }'
+}
+
+# Runs a systemctl verb on the selected units.
+systemctl_units() {
+	units_status=0
+	for manager in user system; do
+		units=$(selected_units "$manager")
+		[ -n "$units" ] || continue
+		# shellcheck disable=SC2086
+		run_systemctl "$manager" "$@" -- $units || units_status=$?
+	done
+	return "$units_status"
+}
+
+colored_units() (
+	export SYSTEMD_COLORS=1
+	systemctl_units "$@"
+)
+
+change_units() {
+	command_status=0
+	systemctl_units "$@" || command_status=$?
+	printf '\n'
+	colored_units status --no-pager || true
+	return "$command_status"
 }
 
 execute_action() {
 	case "$action" in
-		enable|disable|start|stop|restart)
-			command_status=0
-			run_systemctl "$manager" "$action" -- "$service_name" || command_status=$?
-			printf '\n'
-			SYSTEMD_COLORS=1 run_systemctl "$manager" status --no-pager -- "$service_name" || true
-			return "$command_status"
+		enable|disable|start|stop|restart|reload|mask|unmask)
+			change_units "$action" "$@"
 			;;
-		status)
-			SYSTEMD_COLORS=1 run_systemctl "$manager" status --no-pager -- "$service_name"
+		enable_now)
+			change_units enable --now "$@"
+			;;
+		disable_now)
+			change_units disable --now "$@"
+			;;
+		status|cat)
+			colored_units "$action" --no-pager "$@"
+			;;
+		show)
+			systemctl_units show --no-pager "$@"
+			;;
+		edit)
+			systemctl_units edit "$@" || pause_on_failure
 			;;
 		tail)
-			run_journalctl "$manager" "$service_name" -f
+			run_journalctl -f "$@"
 			;;
 		boot_logs)
-			run_journalctl "$manager" "$service_name" --boot
+			run_journalctl --boot "$@"
 			;;
 		*)
 			printf 'Unknown action: %s\n' "$action" >&2
@@ -347,9 +683,32 @@ execute_action() {
 	esac
 }
 
+# Keeps the terminal open, so that the error can be read.
+pause_on_failure() {
+	failure=$?
+	if [ -t 0 ]; then
+		printf 'Failed. Press Enter to close. '
+		read -r _
+	fi
+	return "$failure"
+}
+
+has_terminal() {
+	[ -n "${ROFI_SYSTEMD_FORCE_INLINE-}" ] || [ -t 1 ]
+}
+
+run_in_terminal() {
+	[ -z "$verbose" ] || set -- --verbose "$@"
+	sh -c "exec $term \"\$@\"" sh "$script_path" "$@"
+}
+
 launch_in_terminal() {
-	exec sh -c "exec $term \"\$@\"" sh "$script_path" --run-action \
-		"$action" "$service_name" "$manager"
+	[ $# -eq 0 ] || set -- -- "$@"
+	# shellcheck disable=SC2086
+	set -- "$(printf '%s' "$actions" | tr '\n' ,)" $selection "$@"
+	set -- --run-action "$@"
+	[ -z "$verbose" ] || set -- --verbose "$@"
+	exec sh -c "exec $term \"\$@\"" sh "$script_path" "$@"
 }
 
 has_log_viewer() {
@@ -404,7 +763,7 @@ pipe_to_log_viewer() {
 
 		(
 			exec >"$fifo"
-			run_journalctl --exec "$manager" "$service_name" "$journal_flag"
+			run_journalctl --exec "$journal_flag" "$@"
 		) &
 		producer_pid=$!
 
@@ -416,31 +775,53 @@ pipe_to_log_viewer() {
 	)
 }
 
-run_action_with_output() {
-	if [ -z "${ROFI_SYSTEMD_FORCE_INLINE-}" ] && [ ! -t 1 ]; then
-		launch_in_terminal
+run_actions() {
+	if ! has_terminal; then
+		launch_in_terminal "$@"
 	fi
 
-	case "$action" in
-		tail|boot_logs)
-			if has_log_viewer; then
-				pipe_to_log_viewer
-				return
-			fi
-			;;
-	esac
+	run_status=0
+	paged_actions=
+	for action in $actions; do
+		case "$action" in
+			tail|boot_logs)
+				if has_log_viewer; then
+					page_actions "$@"
+					pipe_to_log_viewer "$@"
+					run_status=$?
+					continue
+				fi
+				;;
+		esac
 
-	case "$action" in
-		tail)
-			execute_action
-			;;
-		*)
-			execute_action | less -R
-			;;
-	esac
+		case "$action" in
+			tail|edit)
+				page_actions "$@"
+				execute_action "$@"
+				run_status=$?
+				;;
+			*)
+				paged_actions="$paged_actions $action"
+				;;
+		esac
+	done
+	page_actions "$@"
+	return "$run_status"
 }
 
-select_service_and_act() {
+# Shows the output of the actions collected so far in a single pager.
+page_actions() {
+	[ -n "$paged_actions" ] || return 0
+	next_action=$action
+	for action in $paged_actions; do
+		execute_action "$@"
+	done | less -R
+	run_status=$?
+	action=$next_action
+	paged_actions=
+}
+
+select_units_and_act() {
 	menu_dir=$(mktemp -d) || exit 1
 	menu_entries_file=$menu_dir/entries
 
@@ -453,93 +834,160 @@ select_service_and_act() {
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
 
-	# shellcheck disable=SC2086
-	result=$(all_units |
-		tee "$menu_entries_file" |
-		cut -f1 |
-		$rofi_command "systemd unit: " \
-			-format i -no-custom \
-			-mesg "$bindings_help" \
-			-theme-str 'mainbox { children: [ inputbar, listview, message ]; }' \
-			-kb-custom-1 "${enable_key}" \
-			-kb-custom-2 "${disable_key}" \
-			-kb-custom-3 "${stop_key}" \
-			-kb-custom-4 "${restart_key}" \
-			-kb-custom-5 "${tail_key}" \
-			-kb-custom-6 "${boot_logs_key}")
+	while :; do
+		# shellcheck disable=SC2086
+		result=$(all_units |
+			tee "$menu_entries_file" |
+			rofi_rows |
+			$rofi_command "systemd unit${states:+ ($states)}: " \
+				-format i -no-custom -multi-select \
+				-mesg "$bindings_help" \
+				-theme-str 'mainbox { children: [ inputbar, listview, message ]; }' \
+				-kb-custom-1 "${enable_key}" \
+				-kb-custom-2 "${disable_key}" \
+				-kb-custom-3 "${stop_key}" \
+				-kb-custom-4 "${restart_key}" \
+				-kb-custom-5 "${tail_key}" \
+				-kb-custom-6 "${boot_logs_key}" \
+				-kb-custom-8 "${states_key}" \
+				-kb-custom-9 "${daemon_reload_key}" \
+				-kb-custom-10 "${cat_key}")
 
-	rofi_exit=$?
+		case "$?" in
+			1) exit 1 ;;
+			10) actions='enable' ;;
+			11) actions='disable' ;;
+			12) actions='stop' ;;
+			13) actions='restart' ;;
+			14) actions='tail' ;;
+			15) actions='boot_logs' ;;
+			16) actions='list_actions' ;;
+			17)
+				select_states
+				continue
+				;;
+			18)
+				select_daemon_reload
+				continue
+				;;
+			19) actions='cat' ;;
+			*) actions=$default_action ;;
+		esac
+		break
+	done
 
-	case "$rofi_exit" in
-		1)
-			exit 1
-			;;
-		10)
-			action='enable'
-			;;
-		11)
-			action='disable'
-			;;
-		12)
-			action='stop'
-			;;
-		13)
-			action='restart'
-			;;
-		14)
-			action='tail'
-			;;
-		15)
-			action='boot_logs'
-			;;
-		16)
-			action='list_actions'
-			;;
-		*)
-			action=$default_action
-			;;
-	esac
+	[ -s "$menu_entries_file" ] || die "No units found${states:+ in state: $states}"
 
-	case "$result" in
-		''|*[!0-9]*)
-			printf 'Unable to parse selection index.\n' >&2
-			exit 1
-			;;
-	esac
+	selection=$(printf '%s\n' "$result" | awk -F "$tab" -v OFS="$tab" '
+		NR == FNR {
+			if ($0 !~ /^[0-9]+$/) {
+				exit
+			}
+			wanted[$0 + 1] = 1
+			next
+		}
+		FNR in wanted { print $2, $3 }
+	' - "$menu_entries_file")
+	[ -n "$selection" ] || die 'Unable to parse selection.'
 
-	selection_line=$(sed -n "$((result + 1))p" "$menu_entries_file")
-	IFS="$tab" read -r _display_name service_name manager <<EOF
-$selection_line
-EOF
+	resolve_templates || exit 1
+	selection_count=$(printf '%s\n' "$selection" | wc -l)
+
+	if [ "$actions" = list_actions ]; then
+		actions=$(select_actions) || exit 1
+		[ -n "$actions" ] || exit 1
+	fi
 
 	# launch_in_terminal replaces this process, which skips the EXIT trap.
 	cleanup_menu_dir
 
-	if [ -z "$service_name" ] || [ -z "$manager" ]; then
-		printf 'Unable to parse selection.\n' >&2
-		exit 1
-	fi
-
-	if [ "$action" = list_actions ]; then
-		action=$(select_action) || exit 1
-		[ -n "$action" ] || exit 1
-	fi
-
-	run_action_with_output
+	run_actions "$@"
 }
 
-if [ "$1" = --run-action ]; then
-	action=$2
-	service_name=$3
-	manager=$4
+run_action_usage() {
+	die "Usage: $0 --run-action ACTION[,ACTION]... UNIT MANAGER [UNIT MANAGER]... [-- ARG...]"
+}
 
-	if [ -z "$action" ] || [ -z "$service_name" ] || [ -z "$manager" ]; then
-		printf 'Usage: %s --run-action ACTION UNIT MANAGER\n' "$0" >&2
-		exit 1
-	fi
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-u|--user)
+			managers=user
+			;;
+		--sys|--system)
+			managers=system
+			;;
+		-s|--state)
+			[ $# -gt 1 ] || die "$1 needs a state"
+			states="$states $2"
+			shift
+			;;
+		--state=*)
+			states="$states ${1#*=}"
+			;;
+		-V|--verbose)
+			verbose=1
+			;;
+		-h|--help)
+			usage
+			exit
+			;;
+		--daemon-reload)
+			run_systemctl "$2" daemon-reload || pause_on_failure
+			exit
+			;;
+		--run-action)
+			shift
+			[ $# -gt 0 ] || run_action_usage
+			actions=$(printf '%s\n' "$1" | tr , '\n')
+			shift
+			selection=
+			while [ $# -gt 0 ] && [ "$1" != -- ]; do
+				if [ -z "$1" ] || [ -z "${2-}" ]; then
+					run_action_usage
+				fi
+				selection=$selection${selection:+$newline}$1$tab$2
+				shift 2
+			done
+			if [ -z "$actions" ] || [ -z "$selection" ]; then
+				run_action_usage
+			fi
+			[ $# -eq 0 ] || shift
+			run_actions "$@"
+			exit
+			;;
+		--)
+			shift
+			break
+			;;
+		-*)
+			while [ $# -gt 0 ] && [ "$1" != -- ]; do
+				rofi_args="$rofi_args $1"
+				shift
+			done
+			continue
+			;;
+		*)
+			default_action=$1
+			;;
+	esac
+	shift
+done
 
-	run_action_with_output
-	exit $?
+default_action=$(normalize_action "$default_action")
+check_action "$default_action"
+
+# shellcheck disable=SC2086
+states=$(printf '%s ' $states | tr -s ', ' '  ' | sed 's/ $//')
+if [ -n "$states" ]; then
+	known_states=" $(systemctl --state=help | tr '\n' ' ') "
+	for state in $states; do
+		case "$known_states" in
+			*" $state "*) ;;
+			*) die "Unknown state: $state (see systemctl --state=help)" ;;
+		esac
+	done
 fi
 
-select_service_and_act
+rofi_command=${ROFI_SYSTEMD_ROFI_COMMAND-"rofi$rofi_args -dmenu -i -p"}
+
+select_units_and_act "$@"
