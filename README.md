@@ -51,7 +51,10 @@ authorization through polkit.
 
 The default behavior of rofi-systemd is to pop up a menu of actions once a unit
 has been selected. This can be changed by setting `ROFI_SYSTEMD_DEFAULT_ACTION`
-to a different action, i.e. one of:
+to a different action, listed below. The menu shows a summary of the unit's
+current state, and only offers the actions which make sense in that state, for
+example `start` but not `stop` or `restart` when the unit isn't running.
+
  - enable
  - disable
  - start

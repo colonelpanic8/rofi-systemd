@@ -146,18 +146,114 @@ bindings_help="Act immediately:  $enable_key${nbsp}enable   $disable_key${nbsp}d
 $stop_key${nbsp}stop   $restart_key${nbsp}restart   $tail_key${nbsp}tail   \
 $boot_logs_key${nbsp}boot_logs"
 
-all_actions="enable
-disable
-start
-stop
-status
-restart
-tail
-boot_logs"
+load_unit_state() {
+	load_state='' active_state='' sub_state='' unit_file_state='' description=''
+	can_start='' can_stop='' unit_result='' active_since='' inactive_since=''
+
+	# Fails for template units, which have no state of their own.
+	unit_properties=$(run_systemctl "$manager" show \
+		-p LoadState,ActiveState,SubState,UnitFileState,Description \
+		-p CanStart,CanStop,Result,ActiveEnterTimestamp,InactiveEnterTimestamp \
+		-- "$service_name" 2>/dev/null) || return 0
+
+	while IFS= read -r line; do
+		case "$line" in
+			*=*)
+				key=${line%%=*}
+				value=${line#*=}
+				case "$key" in
+					LoadState) load_state=$value ;;
+					ActiveState) active_state=$value ;;
+					SubState) sub_state=$value ;;
+					UnitFileState) unit_file_state=$value ;;
+					Description) description=$value ;;
+					CanStart) can_start=$value ;;
+					CanStop) can_stop=$value ;;
+					Result) unit_result=$value ;;
+					ActiveEnterTimestamp) active_since=$value ;;
+					InactiveEnterTimestamp) inactive_since=$value ;;
+				esac
+				;;
+		esac
+	done <<EOF
+$unit_properties
+EOF
+}
+
+unit_summary() {
+	printf '[%s] %s' "$manager" "$service_name"
+	if [ -z "$active_state" ]; then
+		printf '\nstate unavailable\n'
+		return
+	fi
+
+	if [ -n "$description" ] && [ "$description" != "$service_name" ]; then
+		printf ': %s' "$description"
+	fi
+
+	case "$active_state" in
+		active|reloading|refreshing) since=$active_since ;;
+		inactive|failed) since=$inactive_since ;;
+		*) since='' ;;
+	esac
+	case "$unit_result" in
+		''|success) detail=$sub_state ;;
+		*) detail="${sub_state:+$sub_state, }$unit_result" ;;
+	esac
+
+	file_summary=${unit_file_state:-$load_state}
+	case "$load_state" in
+		''|loaded|"$unit_file_state") ;;
+		masked)
+			case "$unit_file_state" in
+				masked*) ;;
+				?*) file_summary="$unit_file_state ($load_state)" ;;
+			esac
+			;;
+		*)
+			[ -z "$unit_file_state" ] || file_summary="$unit_file_state ($load_state)"
+			;;
+	esac
+
+	printf '\n%s%s%s\n%s\n' "$active_state" "${detail:+ ($detail)}" \
+		"${since:+ since $since}" "$file_summary"
+}
+
+available_actions() {
+	# First, so that a stray Enter in the menu is harmless.
+	echo status
+
+	# Without a known state, hiding an action could hide the one needed.
+	if [ -z "$active_state" ]; then
+		printf '%s\n' enable disable start stop restart tail boot_logs
+		return
+	fi
+
+	case "$unit_file_state" in
+		disabled|enabled-runtime|indirect|linked|linked-runtime) echo enable ;;
+	esac
+	case "$unit_file_state" in
+		enabled|enabled-runtime|indirect|linked|linked-runtime) echo disable ;;
+	esac
+	case "$active_state" in
+		inactive|failed|deactivating)
+			[ "$can_start" != yes ] || echo start
+			;;
+		*)
+			[ "$can_stop" != yes ] || echo stop
+			[ "$can_start$can_stop" != yesyes ] || echo restart
+			;;
+	esac
+	printf '%s\n' tail boot_logs
+}
 
 select_action() {
+	load_unit_state
+	# rofi parses -mesg as Pango markup.
+	summary=$(unit_summary | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+
 	# shellcheck disable=SC2086
-	printf '%s\n' "$all_actions" | $rofi_command "Select action: " -no-custom
+	available_actions | $rofi_command "Select action: " -no-custom -mesg "$summary"
 }
 
 run_systemctl() {
